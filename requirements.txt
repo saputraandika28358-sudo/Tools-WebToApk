@@ -1,0 +1,2 @@
+# Tidak ada dependency pip wajib.
+# Tools-WebToApk v2 menggunakan Python standard library.
