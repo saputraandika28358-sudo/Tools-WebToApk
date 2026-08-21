@@ -1,175 +1,521 @@
 #!/usr/bin/env python3
-"""
-Tools-WebToApk v2
-Real Android WebView project generator + optional Gradle build.
-No fake APK generation: the APK is produced by Gradle/Android SDK.
-"""
-import argparse, os, re, shutil, subprocess, sys
+
+import os
+import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
-ROOT = Path(__file__).resolve().parent
-TEMPLATE = ROOT / "android-template"
+APP_DIR = Path(__file__).resolve().parent
+TEMPLATE_DIR = APP_DIR / "android-template"
 
-def die(msg, code=1):
-    print(f"[ERROR] {msg}")
-    sys.exit(code)
 
-def ask(prompt, default=""):
-    value = input(f"{prompt}" + (f" [{default}]" if default else "") + ": ").strip()
-    return value or default
+def log(msg):
+    print(f"[+] {msg}")
 
-def valid_url(value):
-    value = value.strip()
-    if not re.match(r"^https?://", value, re.I):
-        value = "https://" + value
-    p = urlparse(value)
-    if not p.netloc:
-        die("URL tidak valid.")
-    return value
 
-def valid_package(value):
-    return bool(re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)+$", value))
+def error(msg):
+    print(f"[!] {msg}")
 
-def java_quote(s):
-    return s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
-def xml_quote(s):
-    return (s.replace("&", "&amp;").replace("<", "&lt;")
-             .replace(">", "&gt;").replace('"', "&quot;").replace("'", "&apos;"))
+def command_exists(command):
+    return shutil.which(command) is not None
 
-def find_cmd(name):
-    return shutil.which(name)
 
-def find_sdk():
-    env = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
-    candidates = [Path(env)] if env else []
-    candidates += [
-        Path.home() / "Android/Sdk",
-        Path.home() / "android-sdk",
-        Path("/data/data/com.termux/files/home/android-sdk"),
-    ]
-    for p in candidates:
-        if p and p.exists():
-            return p
-    return None
-
-def make_project(url, name, package, output, fullscreen=False):
-    if output.exists():
-        shutil.rmtree(output)
-    shutil.copytree(TEMPLATE, output)
-
-    # Move Java package directory.
-    old_java = output / "app/src/main/java/com/tools/webtoapk/MainActivity.java"
-    new_java = output / "app/src/main/java" / Path(*package.split(".")) / "MainActivity.java"
-    new_java.parent.mkdir(parents=True, exist_ok=True)
-
-    java = old_java.read_text(encoding="utf-8")
-    java = java.replace("__PACKAGE__", package)
-    java = java.replace("__URL__", java_quote(url))
-    java = java.replace("__APP_NAME__", java_quote(name))
-    java = java.replace("__FULLSCREEN__", "true" if fullscreen else "false")
-    old_java.unlink()
-    new_java.write_text(java, encoding="utf-8")
-
-    manifest = (output / "app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
-    manifest = manifest.replace("__PACKAGE__", package)
-    manifest = manifest.replace("__APP_NAME__", xml_quote(name))
-    (output / "app/src/main/AndroidManifest.xml").write_text(manifest, encoding="utf-8")
-
-    gradle = (output / "app/build.gradle").read_text(encoding="utf-8")
-    gradle = gradle.replace("__PACKAGE__", package)
-    (output / "app/build.gradle").write_text(gradle, encoding="utf-8")
-
-    return output
-
-def build_project(project, sdk):
-    gradle = find_cmd("gradle")
-    if not gradle:
-        print("[WARN] Gradle tidak ditemukan di PATH.")
-        print("       Project sudah dibuat, tetapi APK belum dibuild.")
+def valid_url(url):
+    try:
+        parsed = urlparse(url)
+        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+    except Exception:
         return False
 
-    env = os.environ.copy()
-    env["ANDROID_HOME"] = str(sdk)
-    env["ANDROID_SDK_ROOT"] = str(sdk)
 
-    print("[INFO] Gradle build dimulai...")
-    result = subprocess.run(
-        [gradle, "--no-daemon", "assembleDebug"],
-        cwd=project, env=env
+def valid_package(package):
+    pattern = r"^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)+$"
+    return re.match(pattern, package) is not None
+
+
+def package_to_path(package):
+    return package.replace(".", "/")
+
+
+def java_escape(text):
+    return text.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def create_template():
+    """
+    Membuat Android WebView template secara otomatis.
+    """
+
+    log("Membuat android-template...")
+
+    if TEMPLATE_DIR.exists():
+        shutil.rmtree(TEMPLATE_DIR)
+
+    app_dir = TEMPLATE_DIR / "app"
+    main_dir = app_dir / "src" / "main"
+    java_dir = main_dir / "java"
+
+    app_dir.mkdir(parents=True, exist_ok=True)
+    main_dir.mkdir(parents=True, exist_ok=True)
+
+    settings_gradle = """pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+rootProject.name = "WebToApk"
+include(":app")
+"""
+
+    root_gradle = """plugins {
+    id 'com.android.application' version '8.6.1' apply false
+}
+"""
+
+    app_gradle = """plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace "__PACKAGE__"
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "__PACKAGE__"
+        minSdk 23
+        targetSdk 35
+        versionCode 1
+        versionName "1.0"
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile(
+                'proguard-android-optimize.txt'
+            ), 'proguard-rules.pro'
+        }
+    }
+}
+    
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.webkit:webkit:1.12.1'
+}
+"""
+
+    manifest = """<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application
+        android:allowBackup="true"
+        android:label="__APP_NAME__"
+        android:supportsRtl="true"
+        android:theme="@style/AppTheme"
+        android:usesCleartextTraffic="false">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+        </activity>
+
+    </application>
+
+</manifest>
+"""
+
+    styles_dir = main_dir / "res" / "values"
+    styles_dir.mkdir(parents=True, exist_ok=True)
+
+    styles_xml = """<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <style name="AppTheme"
+        parent="android:style/Theme.Material.Light.NoActionBar">
+
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:colorAccent">#6750A4</item>
+
+    </style>
+
+</resources>
+"""
+
+    proguard = """# WebToApk default ProGuard configuration
+"""
+
+    (TEMPLATE_DIR / "settings.gradle").write_text(
+        settings_gradle,
+        encoding="utf-8"
     )
-    apk = project / "app/build/outputs/apk/debug/app-debug.apk"
 
-    if result.returncode != 0:
-        print("[ERROR] Gradle gagal.")
-        return False
-    if not apk.exists():
-        print("[ERROR] Gradle selesai tetapi APK tidak ditemukan.")
+    (TEMPLATE_DIR / "build.gradle").write_text(
+        root_gradle,
+        encoding="utf-8"
+    )
+
+    (app_dir / "build.gradle").write_text(
+        app_gradle,
+        encoding="utf-8"
+    )
+
+    (app_dir / "proguard-rules.pro").write_text(
+        proguard,
+        encoding="utf-8"
+    )
+
+    (main_dir / "AndroidManifest.xml").write_text(
+        manifest,
+        encoding="utf-8"
+    )
+
+    (styles_dir / "styles.xml").write_text(
+        styles_xml,
+        encoding="utf-8"
+    )
+
+    log("Template Android berhasil dibuat.")
+
+
+def create_activity(
+    project_dir,
+    package,
+    url,
+    fullscreen
+):
+    package_path = package_to_path(package)
+
+    java_dir = (
+        project_dir
+        / "app"
+        / "src"
+        / "main"
+        / "java"
+        / package_path
+    )
+
+    java_dir.mkdir(parents=True, exist_ok=True)
+
+    fullscreen_code = ""
+
+    if fullscreen:
+        fullscreen_code = """
+        getWindow().setFlags(
+                WindowManager.LayoutParams.FLAG_FULLSCREEN,
+                WindowManager.LayoutParams.FLAG_FULLSCREEN
+        );
+"""
+
+    activity = f"""package {package};
+
+import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.os.Bundle;
+import android.view.WindowManager;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+
+public class MainActivity extends Activity {{
+
+    private WebView webView;
+
+    @SuppressLint("SetJavaScriptEnabled")
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {{
+        super.onCreate(savedInstanceState);
+
+        {fullscreen_code}
+
+        webView = new WebView(this);
+
+        WebSettings settings = webView.getSettings();
+
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setDatabaseEnabled(true);
+        settings.setAllowFileAccess(true);
+        settings.setAllowContentAccess(true);
+        settings.setBuiltInZoomControls(false);
+        settings.setDisplayZoomControls(false);
+
+        webView.setWebViewClient(new WebViewClient());
+
+        webView.loadUrl("{java_escape(url)}");
+
+        setContentView(webView);
+    }}
+
+    @Override
+    public void onBackPressed() {{
+        if (webView != null && webView.canGoBack()) {{
+            webView.goBack();
+        }} else {{
+            super.onBackPressed();
+        }}
+    }}
+}}
+"""
+
+    activity_file = java_dir / "MainActivity.java"
+    activity_file.write_text(activity, encoding="utf-8")
+
+
+def create_project(
+    url,
+    app_name,
+    package,
+    output,
+    fullscreen
+):
+    if output.exists():
+        log(f"Menghapus output lama: {output}")
+        shutil.rmtree(output)
+
+    log("Menyalin Android template...")
+
+    shutil.copytree(TEMPLATE_DIR, output)
+
+    app_gradle = output / "app" / "build.gradle"
+    text = app_gradle.read_text(encoding="utf-8")
+    text = text.replace("__PACKAGE__", package)
+    app_gradle.write_text(text, encoding="utf-8")
+
+    manifest = (
+        output
+        / "app"
+        / "src"
+        / "main"
+        / "AndroidManifest.xml"
+    )
+
+    text = manifest.read_text(encoding="utf-8")
+    text = text.replace("__APP_NAME__", app_name)
+    manifest.write_text(text, encoding="utf-8")
+
+    create_activity(
+        output,
+        package,
+        url,
+        fullscreen
+    )
+
+    log("Project Android berhasil dibuat.")
+
+
+def check_environment():
+    print()
+    print("=== Pemeriksaan Environment ===")
+
+    missing = []
+
+    if not command_exists("java"):
+        missing.append("java")
+
+    if not command_exists("gradle"):
+        missing.append("gradle")
+
+    if missing:
+        error("Program berikut belum tersedia:")
+        for item in missing:
+            print(f"  - {item}")
+
+        print()
+        print("Install Java dan Gradle sesuai environment Android/Termux kamu.")
         return False
 
-    print(f"[SUCCESS] APK nyata berhasil dibuat:")
-    print(apk)
+    log("Java ditemukan.")
+    log("Gradle ditemukan.")
+
     return True
 
+
+def build_apk(project_dir):
+    print()
+    log("Memulai proses build APK...")
+
+    gradlew = project_dir / "gradlew"
+
+    if gradlew.exists():
+        if os.name != "nt":
+            gradlew.chmod(gradlew.stat().st_mode | 0o111)
+
+        command = [str(gradlew), "assembleDebug"]
+
+    else:
+        command = [
+            "gradle",
+            "assembleDebug"
+        ]
+
+    try:
+        subprocess.run(
+            command,
+            cwd=project_dir,
+            check=True
+        )
+    except subprocess.CalledProcessError as exc:
+        error(f"Build gagal dengan exit code {exc.returncode}")
+        return None
+
+    apk = (
+        project_dir
+        / "app"
+        / "build"
+        / "outputs"
+        / "apk"
+        / "debug"
+        / "app-debug.apk"
+    )
+
+    if apk.exists():
+        log("APK berhasil dibuat!")
+        return apk
+
+    error("Gradle selesai tetapi APK tidak ditemukan.")
+    return None
+
+
 def interactive():
-    print("=" * 54)
-    print("        Tools-WebToApk v2 - REAL APK BUILDER")
-    print("=" * 54)
-    url = valid_url(ask("URL website", "https://example.com"))
-    name = ask("Nama aplikasi", "My Web App")
-    package = ask("Package name", "com.tools.webtoapk.app")
+    print()
+    print("=" * 55)
+    print("        Tools-WebToApk")
+    print("        Web Website -> Android WebView APK")
+    print("=" * 55)
+    print()
+
+    url = input(
+        "URL website [https://example.com]: "
+    ).strip()
+
+    if not url:
+        url = "https://example.com"
+
+    if not valid_url(url):
+        error("URL tidak valid.")
+        return
+
+    name = input(
+        "Nama aplikasi [My Web App]: "
+    ).strip()
+
+    if not name:
+        name = "My Web App"
+
+    package = input(
+        "Package name [com.tools.webtoapk.app]: "
+    ).strip()
+
+    if not package:
+        package = "com.tools.webtoapk.app"
+
     if not valid_package(package):
-        die("Package tidak valid. Contoh: com.example.myapp")
-    output = Path(ask("Folder output", "WebToApkBuild")).resolve()
-    fullscreen = ask("Fullscreen? y/N", "N").lower() == "y"
-    build = ask("Build APK sekarang? Y/n", "Y").lower() != "n"
+        error("Package name tidak valid.")
+        print(
+            "Contoh: com.tools.bioforge.app"
+        )
+        return
 
-    make_project(url, name, package, output, fullscreen)
-    print(f"[OK] Project dibuat di: {output}")
+    output_name = input(
+        "Folder output [WebToApkBuild]: "
+    ).strip()
 
-    if build:
-        sdk = find_sdk()
-        if not sdk:
-            print("[WARN] Android SDK tidak ditemukan.")
-            print("[INFO] Set ANDROID_HOME/ANDROID_SDK_ROOT lalu build ulang.")
+    if not output_name:
+        output_name = "WebToApkBuild"
+
+    output = APP_DIR / output_name
+
+    fullscreen_input = input(
+        "Fullscreen? y/N [N]: "
+    ).strip().lower()
+
+    fullscreen = fullscreen_input == "y"
+
+    build_input = input(
+        "Build APK sekarang? Y/n [Y]: "
+    ).strip().lower()
+
+    should_build = build_input != "n"
+
+    print()
+    print("--- Konfigurasi ---")
+    print(f"URL       : {url}")
+    print(f"Nama      : {name}")
+    print(f"Package   : {package}")
+    print(f"Output    : {output}")
+    print(f"Fullscreen: {fullscreen}")
+    print()
+
+    create_template()
+
+    create_project(
+        url,
+        name,
+        package,
+        output,
+        fullscreen
+    )
+
+    print()
+    log(f"Project tersedia di:")
+    print(output)
+
+    if should_build:
+        if not check_environment():
+            return
+
+        apk = build_apk(output)
+
+        if apk:
+            print()
+            print("=" * 55)
+            print("BUILD BERHASIL")
+            print("=" * 55)
+            print(f"APK: {apk}")
+            print()
         else:
-            build_project(output, sdk)
+            print()
+            error("APK belum berhasil dibuat.")
+            print(
+                "Project Android tetap tersimpan sehingga "
+                "kamu bisa memperbaiki environment dan build lagi."
+            )
+
 
 def main():
-    ap = argparse.ArgumentParser(description="Tools-WebToApk v2 real Android WebView builder")
-    ap.add_argument("url", nargs="?", help="URL website")
-    ap.add_argument("-n", "--name", default="WebToApkApp")
-    ap.add_argument("-p", "--package", default="com.tools.webtoapk.app")
-    ap.add_argument("-o", "--output", default="WebToApkBuild")
-    ap.add_argument("--fullscreen", action="store_true")
-    ap.add_argument("--no-build", action="store_true")
-    ap.add_argument("--interactive", action="store_true")
-    args = ap.parse_args()
-
-    if args.interactive or not args.url:
+    try:
         interactive()
-        return
+    except KeyboardInterrupt:
+        print("\n\nDibatalkan.")
+    except Exception as exc:
+        print()
+        error("Terjadi error:")
+        print(exc)
 
-    url = valid_url(args.url)
-    if not valid_package(args.package):
-        die("Package harus seperti com.example.app")
-
-    output = Path(args.output).resolve()
-    make_project(url, args.name, args.package, output, args.fullscreen)
-    print(f"[OK] Android project dibuat: {output}")
-
-    if args.no_build:
-        print("[INFO] --no-build: APK tidak dibuild.")
-        return
-
-    sdk = find_sdk()
-    if not sdk:
-        print("[WARN] Android SDK tidak ditemukan; project tetap tersimpan.")
-        print("[INFO] Set ANDROID_HOME/ANDROID_SDK_ROOT untuk melakukan build.")
-        return
-
-    build_project(output, sdk)
 
 if __name__ == "__main__":
     main()
